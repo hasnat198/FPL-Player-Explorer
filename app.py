@@ -7,6 +7,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 from html import escape
 
+import requests     # This line added to display list of players against fpl id and their predicted points in the next gameweek
+
 st.set_page_config(
     page_title="Hasnat's FPL Player Data Explorer",
     page_icon="⚽",
@@ -298,7 +300,12 @@ def load_top_players():
     return pd.read_csv("top_players_next_gw.csv")
 
 
-def show_top_players_pitch(players):
+# def show_top_players_pitch(players):
+# below portion is added in place of the above line to include player list against fpl id and their predicted points in the next gameweek
+def show_top_players_pitch(
+    players,
+    pitch_title="⚽ Top Players · Next Gameweek"
+):
     required = {"web_name", "photo_url", "singular_name_short"}
     missing = required - set(players.columns)
     if missing:
@@ -346,6 +353,12 @@ def show_top_players_pitch(players):
     </style></head><body><div class="pitch"><div class="banner">⚽ Top Players · Next Gameweek</div>
     <svg class="lines" viewBox="0 0 800 640" preserveAspectRatio="none" aria-hidden="true"><g stroke="white" stroke-width="2.5" fill="none" opacity=".85"><path d="M135 8 H665 L795 635 H5 Z"/><path d="M285 8 L265 105 H535 L515 8 M345 8 V44 H455 V8"/><path d="M68 340 H732"/><ellipse cx="400" cy="340" rx="90" ry="60"/><path d="M240 635 L255 535 H545 L560 635 M345 635 V600 H455 V635"/></g></svg>'''
     html += "".join(rows) + "</div></body></html>"
+    # Customize the football pitch heading
+    html = html.replace(
+        "⚽ Top Players · Next Gameweek",
+        escape(pitch_title),
+        1
+    )
     # Allow enough vertical room if a position contains extra players.
     import math
     height = 95 + sum(180 * max(1, math.ceil(int((positions == pos).sum()) / 5)) for pos in ["GKP", "DEF", "MID", "FWD"])
@@ -361,6 +374,448 @@ with st.expander("⚽ Top Players for Next Gameweek", expanded=True):
         st.warning(f"Unable to load top_players_next_gw.csv: {exc}")
     else:
         show_top_players_pitch(top_players)
+        
+# =====================================================
+# SEARCH USER'S FPL TEAM - PITCH VIEW
+# =====================================================
+
+FPL_API = "https://fantasy.premierleague.com/api"
+
+
+# Retrieve data from FPL API
+@st.cache_data(ttl=300, show_spinner=False)
+def get_fpl_api_data(endpoint):
+
+    url = f"{FPL_API}/{endpoint.strip('/')}/"
+
+    response = requests.get(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json"
+        },
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+# Retrieve the current gameweek
+def get_current_gameweek():
+
+    bootstrap = get_fpl_api_data("bootstrap-static")
+
+    for event in bootstrap["events"]:
+
+        if event["is_current"]:
+            return event["id"]
+
+    # Fallback to the latest completed gameweek
+    completed_gameweeks = [
+        event["id"]
+        for event in bootstrap["events"]
+        if event["finished"]
+    ]
+
+    if completed_gameweeks:
+        return max(completed_gameweeks)
+
+    return None
+
+
+# Retrieve the user's FPL squad
+def get_user_fpl_team(fpl_id):
+
+    # Retrieve manager information
+    manager_data = get_fpl_api_data(
+        f"entry/{fpl_id}"
+    )
+
+    # Retrieve current gameweek
+    current_gw = get_current_gameweek()
+
+    if current_gw is None:
+        raise ValueError(
+            "No published gameweek is available."
+        )
+
+    # Retrieve squad from the current gameweek
+    picks_data = get_fpl_api_data(
+        f"entry/{fpl_id}/event/{current_gw}/picks"
+    )
+
+    picks = picks_data.get("picks", [])
+
+    if not picks:
+        raise ValueError(
+            "No squad is available for this gameweek."
+        )
+
+    # Convert squad information into a dataframe
+    squad = pd.DataFrame(picks)
+
+    squad = squad.rename(
+        columns={"element": "id_player"}
+    )
+
+    return manager_data, squad, current_gw
+
+
+# Match user's squad with prediction dataset
+def prepare_user_squad(squad, prediction_df):
+
+    if "id_player" not in prediction_df.columns:
+        raise ValueError(
+            "id_player is missing from points_f.csv."
+        )
+
+    predictions = prediction_df.copy()
+    squad = squad.copy()
+
+    # Ensure matching data types
+    predictions["id_player"] = pd.to_numeric(
+        predictions["id_player"],
+        errors="coerce"
+    )
+
+    squad["id_player"] = pd.to_numeric(
+        squad["id_player"],
+        errors="coerce"
+    )
+
+    predictions = predictions.dropna(
+        subset=["id_player"]
+    )
+
+    # Keep latest record if multiple records exist
+    if "round" in predictions.columns:
+
+        predictions["round"] = pd.to_numeric(
+            predictions["round"],
+            errors="coerce"
+        )
+
+        predictions = predictions.sort_values(
+            "round",
+            ascending=False,
+            na_position="last"
+        )
+
+    predictions = predictions.drop_duplicates(
+        subset=["id_player"],
+        keep="first"
+    )
+
+    # Match FPL squad with local prediction data
+    user_players = squad.merge(
+        predictions,
+        on="id_player",
+        how="left",
+        indicator=True,
+        suffixes=("_pick", "")
+    )
+
+    # Retrieve official player information
+    # for players missing from points_f.csv
+    bootstrap = get_fpl_api_data("bootstrap-static")
+
+    official_players = {
+        player["id"]: player
+        for player in bootstrap["elements"]
+    }
+
+    position_mapping = {
+        1: "GKP",
+        2: "DEF",
+        3: "MID",
+        4: "FWD"
+    }
+
+    # Ensure required display columns exist
+    required_columns = [
+        "web_name",
+        "photo_url",
+        "singular_name_short",
+        "current_price",
+        "predicted_point",
+        "next1gw_opponent",
+        "availability"
+    ]
+
+    for col in required_columns:
+
+        if col not in user_players.columns:
+            user_players[col] = None
+
+    # Fill missing basic player information
+    for idx, row in user_players.iterrows():
+
+        player_id = row["id_player"]
+
+        official = official_players.get(
+            player_id, {}
+        )
+
+        if pd.isna(row["web_name"]):
+
+            user_players.at[idx, "web_name"] = (
+                official.get(
+                    "web_name",
+                    f"Player {player_id}"
+                )
+            )
+
+        if pd.isna(row["singular_name_short"]):
+
+            user_players.at[
+                idx, "singular_name_short"
+            ] = position_mapping.get(
+                official.get("element_type"),
+                "Unknown"
+            )
+
+        if pd.isna(row["current_price"]):
+
+            now_cost = official.get("now_cost")
+
+            if now_cost is not None:
+
+                user_players.at[
+                    idx, "current_price"
+                ] = now_cost / 10
+
+    # Preserve original FPL squad order
+    if "position" in user_players.columns:
+
+        user_players = user_players.sort_values(
+            "position"
+        )
+
+    return user_players
+
+
+# =====================================================
+# DISPLAY FPL TEAM SEARCH BOX
+# =====================================================
+
+with st.expander(
+    "⚽ Search Your FPL Team",
+    expanded=True
+):
+
+    st.caption(
+        "Enter your FPL ID to view your squad "
+        "and predicted points for the next gameweek."
+    )
+
+    with st.form("fpl_team_search_form"):
+
+        search_col, button_col = st.columns([4, 1])
+
+        with search_col:
+
+            fpl_id_input = st.text_input(
+                "Enter your FPL ID",
+                placeholder="Example: 1234567"
+            )
+
+        with button_col:
+
+            st.write("")
+            st.write("")
+
+            search_team = st.form_submit_button(
+                "Search Team",
+                type="primary",
+                use_container_width=True
+            )
+
+    # Search button clicked
+    if search_team:
+
+        # Clear previous search results
+        st.session_state.pop(
+            "searched_fpl_team", None
+        )
+
+        fpl_id_input = fpl_id_input.strip()
+
+        if (
+            not fpl_id_input.isdigit()
+            or int(fpl_id_input) <= 0
+        ):
+
+            st.warning(
+                "Please enter a valid numeric FPL ID."
+            )
+
+        else:
+
+            try:
+
+                with st.spinner(
+                    "Retrieving your FPL squad..."
+                ):
+
+                    manager_data, squad, current_gw = (
+                        get_user_fpl_team(
+                            int(fpl_id_input)
+                        )
+                    )
+
+                    user_players = prepare_user_squad(
+                        squad,
+                        df
+                    )
+
+                    # Store results across Streamlit reruns
+                    st.session_state[
+                        "searched_fpl_team"
+                    ] = {
+                        "manager": manager_data,
+                        "players": user_players,
+                        "gameweek": current_gw
+                    }
+
+            except requests.exceptions.HTTPError as e:
+
+                if (
+                    e.response is not None
+                    and e.response.status_code == 404
+                ):
+
+                    st.error(
+                        "FPL ID or published squad not found. "
+                        "Please check your FPL ID."
+                    )
+
+                else:
+
+                    st.error(
+                        f"FPL API error: {e}"
+                    )
+
+            except requests.exceptions.RequestException:
+
+                st.error(
+                    "Unable to connect to the FPL API. "
+                    "Please try again later."
+                )
+
+            except (ValueError, KeyError) as e:
+
+                st.error(
+                    f"Unable to retrieve squad: {e}"
+                )
+
+
+    # Display saved search results
+    if "searched_fpl_team" in st.session_state:
+
+        search_result = st.session_state[
+            "searched_fpl_team"
+        ]
+
+        manager_data = search_result["manager"]
+        user_players = search_result["players"]
+        current_gw = search_result["gameweek"]
+
+        team_name = manager_data.get(
+            "name",
+            "My FPL Team"
+        )
+
+        manager_name = (
+            manager_data.get("player_first_name", "")
+            + " "
+            + manager_data.get("player_last_name", "")
+        ).strip()
+
+        overall_rank = manager_data.get(
+            "summary_overall_rank"
+        )
+
+        total_points = manager_data.get(
+            "summary_overall_points"
+        )
+
+        st.subheader(f"⚽ {team_name}")
+
+        st.caption(
+            f"Manager: {manager_name} | "
+            f"Squad from Gameweek {current_gw}"
+        )
+
+        # Calculate total predicted points
+        predicted_points = pd.to_numeric(
+            user_players["predicted_point"],
+            errors="coerce"
+        )
+
+        total_predicted = predicted_points.sum(
+            min_count=1
+        )
+
+        # Count players with available predictions
+        prediction_count = predicted_points.notna().sum()
+
+        # Display team summary
+        m1, m2, m3, m4 = st.columns(4)
+
+        m1.metric(
+            "Squad Size",
+            len(user_players)
+        )
+
+        m2.metric(
+            "Overall Rank",
+            f"{overall_rank:,}"
+            if overall_rank is not None
+            else "N/A"
+        )
+
+        m3.metric(
+            "Season Points",
+            f"{total_points:,}"
+            if total_points is not None
+            else "N/A"
+        )
+
+        m4.metric(
+            "Squad Predicted Points",
+            f"{total_predicted:.2f}"
+            if pd.notna(total_predicted)
+            else "N/A"
+        )
+
+        # Warn if predictions are missing
+        if prediction_count < len(user_players):
+
+            st.warning(
+                f"Predictions are available for "
+                f"{prediction_count} out of "
+                f"{len(user_players)} players. "
+                "The total includes available predictions only."
+            )
+
+        # Display the user's squad on the football pitch
+        show_top_players_pitch(
+            user_players,
+            pitch_title=f"⚽ {team_name} · Next Gameweek"
+        )
+
+        st.caption(
+            "Predicted points represent the unweighted "
+            "total of squad members, including substitutes. "
+            "Captaincy multipliers are not included."
+        )
+
+
+# =====================================================
+# END OF FPL TEAM SEARCH
+# =====================================================
 
 
 
