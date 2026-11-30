@@ -401,6 +401,50 @@ def get_fpl_api_data(endpoint):
 
     return response.json()
 
+# Calculate estimated available free transfers
+def get_available_transfers(fpl_id):
+
+    history = get_fpl_api_data(
+        f"entry/{fpl_id}/history"
+    )
+
+    gameweeks = sorted(
+        history.get("current", []),
+        key=lambda x: x["event"]
+    )
+
+    chips = {
+        chip["event"]: chip["name"]
+        for chip in history.get("chips", [])
+    }
+
+    free_transfers = 1
+
+    for gw in gameweeks:
+
+        event = gw["event"]
+
+        transfers_used = gw.get("event_transfers", 0)
+
+        active_chip = chips.get(event)
+
+        # Initial squad selection
+        if event == 1:
+            free_transfers = 1
+            continue
+
+        # Wildcard and Free Hit preserve saved transfers
+        if active_chip in ["wildcard", "freehit"]:
+            continue
+
+        # Calculate remaining transfers and add one
+        # for the next gameweek
+        free_transfers = min(
+            5,
+            max(0, free_transfers - transfers_used) + 1
+        )
+
+    return free_transfers
 
 # Retrieve the current gameweek
 def get_current_gameweek():
@@ -761,12 +805,32 @@ with st.expander(
         # Count players with available predictions
         prediction_count = predicted_points.notna().sum()
 
+        # # Display team summary
+        # m1, m2, m3, m4 = st.columns(4)
+
+        # m1.metric(
+        #     "Squad Size",
+        #     len(user_players)
+        # )
+        
         # Display team summary
         m1, m2, m3, m4 = st.columns(4)
 
+        # Calculate available free transfers
+        try:
+
+            available_transfers = get_available_transfers(
+                manager_data["id"]
+            )
+
+        except (requests.exceptions.RequestException, KeyError, ValueError):
+
+            available_transfers = "N/A"
+
         m1.metric(
-            "Squad Size",
-            len(user_players)
+            "Available Transfer",
+            available_transfers,
+            help="Estimated free transfers based on published FPL history."
         )
 
         m2.metric(
@@ -817,7 +881,425 @@ with st.expander(
 # END OF FPL TEAM SEARCH
 # =====================================================
 
+# =====================================================
+# SEARCH FPL LEAGUE - FUNCTIONS
+# =====================================================
 
+# Retrieve league standings, including multiple pages
+@st.cache_data(ttl=300, show_spinner=False)
+def get_fpl_league(league_id):
+
+    all_managers = []
+    page = 1
+    league_name = ""
+
+    while True:
+
+        url = (
+            f"{FPL_API}/leagues-classic/"
+            f"{league_id}/standings/"
+        )
+
+        response = requests.get(
+            url,
+            params={"page_standings": page},
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json"
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        league_name = data.get(
+            "league", {}
+        ).get("name", "FPL League")
+
+        standings = data.get("standings", {})
+
+        all_managers.extend(
+            standings.get("results", [])
+        )
+
+        # Check whether another page exists
+        if not standings.get("has_next", False):
+            break
+
+        page += 1
+
+    return league_name, all_managers
+
+# =====================================================
+# CALCULATE REMAINING CHIPS
+# =====================================================
+
+# Chip rules - adjust if FPL changes season rules
+CHIP_RESET_GW = 20
+
+CHIP_NAMES = {
+    "wildcard": "WC",
+    "freehit": "FH",
+    "bboost": "BB",
+    "3xc": "TC"
+}
+
+
+def get_remaining_chips(fpl_id, target_gw):
+
+    history = get_fpl_api_data(
+        f"entry/{fpl_id}/history"
+    )
+
+    chips_used = history.get("chips", [])
+
+    # Determine the applicable chip period
+    if target_gw < CHIP_RESET_GW:
+
+        period_start = 1
+        period_end = CHIP_RESET_GW - 1
+
+    else:
+
+        period_start = CHIP_RESET_GW
+        period_end = 38
+
+    # Identify chips already used in this period
+    used_chips = {
+        chip["name"]
+        for chip in chips_used
+        if period_start <= chip["event"] <= period_end
+    }
+
+    # Identify remaining chips
+    remaining_chips = [
+        abbreviation
+        for chip, abbreviation in CHIP_NAMES.items()
+        if chip not in used_chips
+    ]
+
+    if remaining_chips:
+
+        return ", ".join(remaining_chips)
+
+    return "None"
+
+# =====================================================
+# PREPARE LEAGUE STANDINGS TABLE
+# =====================================================
+
+def prepare_league_table(managers):
+
+    league_rows = []
+
+    # Retrieve upcoming gameweek
+    bootstrap = get_fpl_api_data("bootstrap-static")
+
+    target_gw = next(
+        (
+            event["id"]
+            for event in bootstrap["events"]
+            if event.get("is_next", False)
+        ),
+        None
+    )
+
+    # Progress bar
+    progress_bar = st.progress(0)
+
+    progress_text = st.empty()
+
+    total_managers = len(managers)
+
+    for i, manager in enumerate(managers):
+
+        fpl_id = manager["entry"]
+
+        progress_text.text(
+            f"Retrieving manager information: "
+            f"{i + 1}/{total_managers}"
+        )
+
+        # Calculate available free transfers
+        try:
+
+            available_transfers = (
+                get_available_transfers(fpl_id)
+            )
+
+        except (
+            requests.exceptions.RequestException,
+            KeyError,
+            ValueError
+        ):
+
+            available_transfers = None
+
+        # Calculate remaining chips
+        try:
+
+            if target_gw is None:
+
+                remaining_chips = "N/A"
+
+            else:
+
+                remaining_chips = get_remaining_chips(
+                    fpl_id,
+                    target_gw
+                )
+
+        except (
+            requests.exceptions.RequestException,
+            KeyError,
+            ValueError
+        ):
+
+            remaining_chips = "N/A"
+
+        # Prepare individual manager record
+        league_rows.append({
+
+            "Rank": manager.get("rank"),
+
+            "Team Name": manager.get("entry_name"),
+
+            "Manager Name": manager.get("player_name"),
+
+            "Total Point": manager.get("total"),
+
+            "Available Transfer": available_transfers,
+
+            "Remaining Chips": remaining_chips
+
+        })
+
+        progress_bar.progress(
+            (i + 1) / total_managers
+        )
+
+    progress_bar.empty()
+    progress_text.empty()
+
+    league_df = pd.DataFrame(
+        league_rows,
+        columns=[
+            "Rank",
+            "Team Name",
+            "Manager Name",
+            "Total Point",
+            "Available Transfer",
+            "Remaining Chips"
+        ]
+    )
+
+    league_df["Available Transfer"] = pd.to_numeric(
+        league_df["Available Transfer"],
+        errors="coerce"
+    ).astype("Int64")
+
+    return league_df.sort_values(
+        "Rank",
+        ascending=True
+    ).reset_index(drop=True)
+    
+# =====================================================
+# DISPLAY FPL LEAGUE SEARCH BOX
+# =====================================================
+
+with st.expander(
+    "🏆 Search Your FPL League",
+    expanded=True
+):
+
+    st.caption(
+        "Enter your FPL League ID to view league "
+        "standings, available transfers and remaining chips."
+    )
+
+    with st.form("fpl_league_search_form"):
+
+        league_search_col, league_button_col = (
+            st.columns([4, 1])
+        )
+
+        with league_search_col:
+
+            league_id_input = st.text_input(
+                "Enter your FPL League ID",
+                placeholder="Example: 123456",
+                key="league_id_input"
+            )
+
+        with league_button_col:
+
+            st.write("")
+            st.write("")
+
+            search_league = st.form_submit_button(
+                "Search League",
+                type="primary",
+                use_container_width=True
+            )
+
+    # Search button clicked
+    if search_league:
+
+        # Clear previous league search results
+        st.session_state.pop(
+            "searched_fpl_league", None
+        )
+
+        league_id_input = league_id_input.strip()
+
+        if (
+            not league_id_input.isdigit()
+            or int(league_id_input) <= 0
+        ):
+
+            st.warning(
+                "Please enter a valid numeric FPL League ID."
+            )
+
+        else:
+
+            try:
+
+                with st.spinner(
+                    "Retrieving FPL league standings..."
+                ):
+
+                    league_name, managers = get_fpl_league(
+                        int(league_id_input)
+                    )
+
+                    if not managers:
+
+                        st.warning(
+                            "No managers found in this league."
+                        )
+
+                    else:
+
+                        league_df = prepare_league_table(
+                            managers
+                        )
+
+                        # Store league results
+                        st.session_state[
+                            "searched_fpl_league"
+                        ] = {
+                            "league_name": league_name,
+                            "league_df": league_df
+                        }
+
+            except requests.exceptions.HTTPError as e:
+
+                if (
+                    e.response is not None
+                    and e.response.status_code == 404
+                ):
+
+                    st.error(
+                        "League not found. "
+                        "Please check your FPL League ID."
+                    )
+
+                else:
+
+                    st.error(
+                        f"FPL API error: {e}"
+                    )
+
+            except requests.exceptions.RequestException:
+
+                st.error(
+                    "Unable to connect to the FPL API. "
+                    "Please try again later."
+                )
+
+            except (ValueError, KeyError) as e:
+
+                st.error(
+                    f"Unable to retrieve league: {e}"
+                )
+
+    # Display saved league results
+    if "searched_fpl_league" in st.session_state:
+
+        league_result = st.session_state[
+            "searched_fpl_league"
+        ]
+
+        league_name = league_result["league_name"]
+
+        league_df = league_result["league_df"]
+
+        st.subheader(f"🏆 {league_name}")
+
+        st.caption(
+            f"Total Managers: {len(league_df):,}"
+        )
+
+        st.dataframe(
+            league_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+
+                "Rank": st.column_config.NumberColumn(
+                    "Rank",
+                    format="%d"
+                ),
+
+                "Team Name": st.column_config.TextColumn(
+                    "Team Name"
+                ),
+
+                "Manager Name": st.column_config.TextColumn(
+                    "Manager Name"
+                ),
+
+                "Total Point": st.column_config.NumberColumn(
+                    "Total Point",
+                    format="%d"
+                ),
+
+                "Available Transfer":
+                    st.column_config.NumberColumn(
+                        "Available Transfer",
+                        format="%d",
+                        help=(
+                            "Estimated available free transfers "
+                            "based on published FPL history."
+                        )
+                    ),
+
+                "Remaining Chips":
+                    st.column_config.TextColumn(
+                        "Remaining Chips",
+                        help=(
+                            "WC: Wildcard, "
+                            "FH: Free Hit, "
+                            "BB: Bench Boost, "
+                            "TC: Triple Captain"
+                        )
+                    )
+            }
+        )
+
+        st.caption(
+            "Available transfers are estimated from published "
+            "gameweek history. Remaining chips refer to the "
+            "applicable chip period for the upcoming gameweek."
+        )
+
+
+# =====================================================
+# END OF FPL LEAGUE SEARCH
+# =====================================================
 
 # =====================================================
 # COLOR CODE NEXT 4 GAMEWEEK OPPONENTS BY xGC PERCENTILE
